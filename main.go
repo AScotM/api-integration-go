@@ -3,17 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -31,15 +33,21 @@ func (h *headersFlag) Set(v string) error {
 }
 
 type result struct {
-	Method      string            `json:"method,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	StatusCode  int               `json:"status_code,omitempty"`
-	Success     bool              `json:"success"`
-	Elapsed     float64           `json:"elapsed_seconds,omitempty"`
-	ContentType string            `json:"content_type,omitempty"`
-	RateLimit   map[string]string `json:"rate_limit,omitempty"`
-	Data        any               `json:"data,omitempty"`
-	Error       string            `json:"error,omitempty"`
+	Method      string             `json:"method,omitempty"`
+	URL         string             `json:"url,omitempty"`
+	StatusCode  int                `json:"status_code,omitempty"`
+	Success     bool               `json:"success"`
+	Elapsed     float64            `json:"elapsed_seconds,omitempty"`
+	ContentType string             `json:"content_type,omitempty"`
+	RateLimit   map[string]string  `json:"rate_limit,omitempty"`
+	Data        any                `json:"data,omitempty"`
+	Attempts    int                `json:"attempts,omitempty"`
+	Bytes       int                `json:"bytes,omitempty"`
+	SHA256      string             `json:"sha256,omitempty"`
+	Protocol    string             `json:"protocol,omitempty"`
+	TLS         string             `json:"tls,omitempty"`
+	Trace       map[string]float64 `json:"trace_ms,omitempty"`
+	Error       string             `json:"error,omitempty"`
 }
 
 type client struct {
@@ -61,13 +69,13 @@ func newClient(raw string, timeout time.Duration, retries int, token, apiKey, ap
 	u.Path = strings.TrimRight(u.Path, "/") + "/"
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
-	h.Set("User-Agent", "api-intergration-go/1.0")
+	h.Set("User-Agent", "api-integration-go/2.0")
 	for _, entry := range custom {
 		parts := strings.SplitN(entry, ":", 2)
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 		if key == "" || strings.ContainsAny(key, " \r\n\t") || strings.ContainsAny(value, "\r\n") {
-			return nil, fmt.Errorf("invalid header %q", entry)
+			return nil, errors.New("invalid custom header")
 		}
 		h.Set(key, value)
 	}
@@ -93,12 +101,18 @@ func (c *client) endpoint(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !within(&url.URL{Path: "/"}, ref) {
+		return "", errors.New("ambiguous endpoint path")
+	}
 	if ref.User != nil || ref.Fragment != "" {
 		return "", errors.New("endpoint userinfo and fragments are not allowed")
 	}
 	if ref.IsAbs() {
 		if ref.Scheme != c.base.Scheme || ref.Host != c.base.Host {
 			return "", errors.New("endpoint must use the configured API origin")
+		}
+		if !within(c.base, ref) {
+			return "", errors.New("endpoint escapes base path")
 		}
 		return ref.String(), nil
 	}
@@ -110,8 +124,8 @@ func (c *client) endpoint(raw string) (string, error) {
 		ref.RawPath = ""
 	}
 	out := c.base.ResolveReference(ref)
-	basePath := path.Clean(c.base.Path)
-	if basePath != "/" && out.Path != basePath && !strings.HasPrefix(out.Path, basePath+"/") {
+
+	if !within(c.base, out) {
 		return "", errors.New("endpoint escapes the base URL path")
 	}
 	return out.String(), nil
@@ -122,7 +136,7 @@ func parseObject(raw string) (map[string]any, error) {
 		return nil, nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+	if err := decode([]byte(raw), &obj); err != nil {
 		return nil, err
 	}
 	if obj == nil {
@@ -134,11 +148,11 @@ func parseObject(raw string) (map[string]any, error) {
 func (c *client) request(ctx context.Context, method, endpoint string, data any, params map[string]any) result {
 	target, err := c.endpoint(endpoint)
 	if err != nil {
-		return result{Method: method, Success: false, Error: err.Error()}
+		return result{Method: method, Success: false, Error: "invalid endpoint or payload"}
 	}
 	u, err := url.Parse(target)
 	if err != nil {
-		return result{Method: method, Success: false, Error: err.Error()}
+		return result{Method: method, Success: false, Error: "invalid endpoint or payload"}
 	}
 	q := u.Query()
 	for k, v := range params {
@@ -160,7 +174,7 @@ func (c *client) request(ctx context.Context, method, endpoint string, data any,
 	if data != nil {
 		payload, err = json.Marshal(data)
 		if err != nil {
-			return result{Method: method, URL: target, Success: false, Error: err.Error()}
+			return result{Method: method, URL: safeURL(target), Success: false, Error: "invalid endpoint or payload"}
 		}
 	}
 	started := time.Now()
@@ -171,36 +185,39 @@ func (c *client) request(ctx context.Context, method, endpoint string, data any,
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		req, reqErr := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(payload))
 		if reqErr != nil {
-			return result{Method: method, URL: target, Success: false, Error: reqErr.Error()}
+			return result{Method: method, URL: safeURL(target), Success: false, Error: "invalid request"}
 		}
+		tr := newTrace()
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), tr.hooks()))
 		req.Header = c.headers.Clone()
 		if data != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		resp, doErr := c.http.Do(req)
 		if doErr != nil {
-			if attempt+1 < maxAttempts && ctx.Err() == nil {
+			if attempt+1 < maxAttempts && ctx.Err() == nil && retryable(doErr) {
 				if !wait(ctx, backoff(attempt)) {
 					break
 				}
 				continue
 			}
-			return result{Method: method, URL: target, Success: false, Elapsed: seconds(started), Error: doErr.Error()}
+			return result{Method: method, URL: safeURL(target), Success: false, Elapsed: seconds(started), Error: transportError(doErr)}
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return result{Method: method, URL: target, StatusCode: resp.StatusCode, Success: false, Elapsed: seconds(started), Error: readErr.Error()}
+			return result{Method: method, URL: safeURL(target), StatusCode: resp.StatusCode, Success: false, Elapsed: seconds(started), Error: readErr.Error()}
 		}
 		if len(body) > 10*1024*1024 {
-			return result{Method: method, URL: target, StatusCode: resp.StatusCode, Success: false, Elapsed: seconds(started), Error: "response exceeds 10 MiB"}
+			return result{Method: method, URL: safeURL(target), StatusCode: resp.StatusCode, Success: false, Elapsed: seconds(started), Error: "response exceeds 10 MiB"}
 		}
 		if (resp.StatusCode == 429 || resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504) && attempt+1 < maxAttempts {
 			delay := backoff(attempt)
-			if value := resp.Header.Get("Retry-After"); value != "" {
-				if s, e := strconv.Atoi(value); e == nil && s >= 0 && s <= 30 {
-					delay = time.Duration(s) * time.Second
+			if d, ok := retryAfter(resp.Header.Get("Retry-After")); ok {
+				if d > 30*time.Second {
+					return result{Method: method, URL: safeURL(target), StatusCode: resp.StatusCode, Error: "Retry-After exceeds retry budget", Attempts: attempt + 1}
 				}
+				delay = d
 			}
 			if !wait(ctx, delay) {
 				break
@@ -209,7 +226,10 @@ func (c *client) request(ctx context.Context, method, endpoint string, data any,
 		}
 		var decoded any
 		if len(body) > 0 {
-			if json.Unmarshal(body, &decoded) != nil {
+			if decode(body, &decoded) != nil {
+				if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
+					return result{Method: method, URL: safeURL(target), StatusCode: resp.StatusCode, Error: "invalid JSON response", Attempts: attempt + 1}
+				}
 				decoded = string(body)
 			}
 		}
@@ -219,20 +239,20 @@ func (c *client) request(ctx context.Context, method, endpoint string, data any,
 				rates[key] = v
 			}
 		}
-		r := result{Method: method, URL: target, StatusCode: resp.StatusCode, Success: resp.StatusCode >= 200 && resp.StatusCode < 300, Elapsed: seconds(started), ContentType: resp.Header.Get("Content-Type"), RateLimit: rates, Data: decoded}
+		r := result{Method: method, URL: safeURL(target), StatusCode: resp.StatusCode, Success: resp.StatusCode >= 200 && resp.StatusCode < 300, Elapsed: seconds(started), ContentType: resp.Header.Get("Content-Type"), RateLimit: rates, Data: decoded, Attempts: attempt + 1, Bytes: len(body), SHA256: fmt.Sprintf("%x", sha256.Sum256(body)), Protocol: resp.Proto, Trace: tr.snapshot(), TLS: tlsName(resp.TLS)}
 		if !r.Success {
 			r.Error = fmt.Sprintf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		return r
 	}
-	return result{Method: method, URL: target, Success: false, Elapsed: seconds(started), Error: ctx.Err().Error()}
+	return result{Method: method, URL: safeURL(target), Success: false, Elapsed: seconds(started), Error: ctx.Err().Error()}
 }
 func seconds(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1e6 }
 func backoff(attempt int) time.Duration {
 	if attempt > 5 {
 		attempt = 5
 	}
-	return time.Duration(1<<attempt) * 500 * time.Millisecond
+	return time.Duration(1<<attempt)*500*time.Millisecond + time.Duration(rand.Intn(250))*time.Millisecond
 }
 func wait(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)
@@ -247,12 +267,12 @@ func wait(ctx context.Context, d time.Duration) bool {
 
 func main() { os.Exit(run()) }
 func run() int {
-	fs := flag.NewFlagSet("api-intergration-go", flag.ContinueOnError)
+	fs := flag.NewFlagSet("api-integration-go", flag.ContinueOnError)
 	base := fs.String("base-url", "https://jsonplaceholder.typicode.com", "API base URL")
 	dataRaw := fs.String("data", "", "JSON request body")
 	paramsRaw := fs.String("params", "", "JSON query parameters")
-	token := fs.String("token", os.Getenv("API_TOKEN"), "Bearer token")
-	apiKey := fs.String("api-key", os.Getenv("API_KEY"), "API key")
+	token := fs.String("token", "", "Bearer token")
+	apiKey := fs.String("api-key", "", "API key")
 	apiKeyHeader := fs.String("api-key-header", "X-API-Key", "API key header name")
 	timeout := fs.Duration("timeout", 10*time.Second, "HTTP timeout, e.g. 10s")
 	retries := fs.Int("retries", 3, "GET/HEAD retries")
@@ -263,6 +283,10 @@ func run() int {
 	delay := fs.Duration("delay", 0, "Delay between pages")
 	output := fs.String("output", "", "Write response to JSON file")
 	compact := fs.Bool("compact", false, "Compact JSON output")
+	overall := fs.Duration("deadline", 2*time.Minute, "Overall operation deadline")
+	force := fs.Bool("force", false, "Replace existing output")
+	insecureHTTP := fs.Bool("allow-http-auth", false, "Allow credentials over plaintext HTTP")
+	format := fs.String("format", "json", "json or text")
 	var headers headersFlag
 	fs.Var(&headers, "header", "Custom NAME:VALUE header; repeatable")
 	fs.Usage = func() {
@@ -270,6 +294,9 @@ func run() int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 2 {
@@ -294,7 +321,7 @@ func run() int {
 	}
 	var body any
 	if *dataRaw != "" {
-		if err = json.Unmarshal([]byte(*dataRaw), &body); err != nil {
+		if err = decode([]byte(*dataRaw), &body); err != nil {
 			fmt.Fprintln(os.Stderr, "invalid --data:", err)
 			return 2
 		}
@@ -309,13 +336,30 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "--data is required for write methods")
 		return 2
 	}
+	if *token == "" {
+		*token = os.Getenv("API_TOKEN")
+	}
+	if *apiKey == "" {
+		*apiKey = os.Getenv("API_KEY")
+	}
+	if *overall <= 0 || *retries > 10 || *pages > 1000 || *pageSize > 100000 || (*format != "json" && *format != "text") || *pageParam == *sizeParam {
+		fmt.Fprintln(os.Stderr, "invalid resource or format settings")
+		return 2
+	}
 	c, err := newClient(*base, *timeout, *retries, *token, *apiKey, *apiKeyHeader, headers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if c.base.Scheme == "http" && !*insecureHTTP && (*token != "" || *apiKey != "" || len(headers) > 0) {
+		fmt.Fprintln(os.Stderr, "HTTP authentication/custom headers require explicit override")
+		return 2
+	}
+	defer c.http.CloseIdleConnections()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *overall)
+	defer cancel()
 	var resultValue any
 	success := true
 	if *pages == 1 {
@@ -326,6 +370,8 @@ func run() int {
 		items := make([]any, 0)
 		history := make([]map[string]any, 0)
 		var failure string
+		completed := 0
+		totalBytes := 0
 		for p := 1; p <= *pages; p++ {
 			q := make(map[string]any, len(params)+2)
 			for k, v := range params {
@@ -346,7 +392,14 @@ func run() int {
 				success = false
 				break
 			}
+			totalBytes += r.Bytes
+			if totalBytes > 64*1024*1024 || len(items)+len(arr) > 1000000 {
+				failure = "aggregate pagination limit exceeded"
+				success = false
+				break
+			}
 			items = append(items, arr...)
+			completed++
 			if len(arr) < *pageSize {
 				break
 			}
@@ -356,7 +409,7 @@ func run() int {
 				break
 			}
 		}
-		out := map[string]any{"success": success, "pages_requested": *pages, "pages_completed": len(history), "items_collected": len(items), "history": history, "data": items}
+		out := map[string]any{"success": success, "pages_requested": *pages, "pages_completed": completed, "pages_attempted": len(history), "items_collected": len(items), "history": history, "data": items}
 		if failure != "" {
 			out["error"] = failure
 		}
@@ -375,7 +428,7 @@ func run() int {
 	encoded = append(encoded, '\n')
 	if *output != "" {
 		target := *output
-		temp, err := os.CreateTemp(path.Dir(target), ".api-output-*")
+		temp, err := os.CreateTemp(filepath.Dir(target), ".api-output-*")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -389,14 +442,26 @@ func run() int {
 			err = closeErr
 		}
 		if err == nil {
-			err = os.Rename(tempName, target)
+			if *force {
+				err = os.Rename(tempName, target)
+			} else {
+				err = os.Link(tempName, target)
+			}
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 	}
-	os.Stdout.Write(encoded)
+	if *format == "text" {
+		if r, ok := resultValue.(result); ok {
+			encoded = []byte(render(r))
+		}
+	}
+	if _, err := os.Stdout.Write(encoded); err != nil {
+		fmt.Fprintln(os.Stderr, "output write failed")
+		return 1
+	}
 	if !success {
 		return 1
 	}
